@@ -166,6 +166,13 @@ def _as_bool_or_raw(value):
         return value
 
 
+def _is_standby(sound_statdata):
+    """True when the soundbar reports standby. Despite its name, "power saving" is "1" while the soundbar is on and "0"
+    in standby (tested on an ATS-1090, YAS-109 family)."""
+    value = sound_statdata.get('power saving') if isinstance(sound_statdata, dict) else None
+    return value is not None and _as_bool_or_raw(value) is False
+
+
 def _as_int_or_raw(value):
     try:
         return int(value)
@@ -707,6 +714,9 @@ class YamahaDevice(MediaPlayerEntity):
             #_LOGGER.debug("04 Update VOL, Shuffle, Repeat, STATE %s, %s", self.entity_id, self._name)
             self._volume = self._player_statdata['vol']
             self._muted = bool(int(self._player_statdata['mute']))
+            if isinstance(self._sound_statdata, dict) and 'mute' in self._sound_statdata:
+                # The network player's mute doesn't silence the TV/HDMI/optical inputs; the soundbar's own mute does
+                self._muted = bool(_as_bool_or_raw(self._sound_statdata['mute']))
             self._sound_mode = SOUND_MODES.get(self._player_statdata['eq'])
 
             self._shuffle = {
@@ -730,7 +740,7 @@ class YamahaDevice(MediaPlayerEntity):
             # }.get(self._player_statdata['status'], STATE_IDLE)
 
             if (self._player_statdata['mode'] in ['-1', '0'] or self._player_statdata['status'] == 'stop'):
-                if _as_bool_or_raw(self._sound_statdata.get('power saving')):
+                if _is_standby(self._sound_statdata):
                     self._state = STATE_OFF
                 elif utcnow() >= (self._idletime_updated_at + AUTOIDLE_STATE_TIMEOUT):
                     self._state = STATE_IDLE
@@ -824,6 +834,14 @@ class YamahaDevice(MediaPlayerEntity):
                 if self._source == 'Idle':
                     self._state = STATE_IDLE
                     self._media_title = None
+                elif _is_standby(self._sound_statdata):
+                    # In standby; the TV may still be sending audio over optical, so check this before the audio stream
+                    self._state = STATE_OFF
+                    self._media_title = self._source
+                elif str(self._sound_statdata.get('Audio Stream', '')).upper() == 'OFF':
+                    # On, but no audio arriving on the input (e.g. the TV is off)
+                    self._state = STATE_IDLE
+                    self._media_title = self._source
                 else:
                     self._state = STATE_PLAYING
                     self._media_title = self._source
@@ -1745,22 +1763,28 @@ class YamahaDevice(MediaPlayerEntity):
 
     async def async_mute_volume(self, mute):
         """Mute (true) or unmute (false) media player."""
+        if isinstance(self._sound_statdata, dict) and 'mute' in self._sound_statdata:
+            # Use the soundbar's own mute, which silences every input (not just network playback)
+            await self.async_set_sound({"mute": bool(mute)})
+            self._muted = bool(_as_bool_or_raw(self._sound_statdata.get('mute', mute)))
+            return
+
         value = await self.async_call_yamaha_httpapi("setPlayerCmd:mute:{0}".format(str(int(mute))), None)
 
         if value == "OK":
             self._muted = bool(int(mute))
 
     async def async_turn_on(self):
-        """Turn the soundbar on by disabling power-saving mode."""
-        await self.async_set_sound({"power_saving": False})
+        """Turn the soundbar on ("power saving" 1 means on, see _is_standby)."""
+        await self.async_set_sound({"power_saving": True})
 
     async def async_turn_off(self):
-        """Turn the soundbar off by enabling power-saving mode."""
-        await self.async_set_sound({"power_saving": True})
+        """Put the soundbar in standby ("power saving" 0)."""
+        await self.async_set_sound({"power_saving": False})
 
     async def async_toggle(self):
         """Toggle power state."""
-        if _as_bool_or_raw(self._sound_statdata.get('power saving')) or self._state == STATE_OFF:
+        if _is_standby(self._sound_statdata) or self._state == STATE_OFF:
             await self.async_turn_on()
         else:
             await self.async_turn_off()
